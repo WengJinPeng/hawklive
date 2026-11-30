@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import random
@@ -22,7 +23,7 @@ from device_identity import IdentityVerifier
 from device_discovery import scan_modbus_networks
 from collector_diagnostics import init_queue, enqueue, prune_queue, redact, diagnostic_scope
 
-COLLECTOR_VERSION = "0.6.15"
+COLLECTOR_VERSION = "0.6.16"
 
 
 def canonical_uuid(value: object) -> str:
@@ -99,6 +100,7 @@ class CloudSyncService:
         self.consecutive_failures = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._workers: dict[str, threading.Thread] = {}
         self._status_lock = threading.RLock()
         self._channel_context = threading.local()
         self._channel_errors: dict[str, str] = {}
@@ -1014,6 +1016,7 @@ class CloudSyncService:
             "oldest_pending_at": self.oldest_pending_at(),
             "remote_discovery_enabled": self.remote_discovery_enabled,
             "channel_errors": dict(self._channel_errors),
+            "channel_alive": {name: worker.is_alive() for name, worker in self._workers.items()},
         }
 
     def stop(self) -> None:
@@ -1032,6 +1035,20 @@ class CloudSyncService:
         if self._maintenance is None:
             self._maintenance = CollectorMaintenance(self)
         return self._maintenance.once()
+
+    def _log_channel_error(self, event: str, message: str) -> None:
+        # The diagnostic callback writes to the same SQLite file as the queue.
+        # A second lock error must not terminate the only worker that can drain it.
+        try:
+            self.add_log("ERROR", event, message)
+        except Exception as exc:
+            try:
+                logging.getLogger(__name__).error(
+                    "%s: %s; diagnostic write failed: %s", event,
+                    redact(message, (self.token,)), redact(exc, (self.token,)),
+                )
+            except Exception:
+                pass  # Even a broken stderr handler must not disable uploads.
 
     def _run_channel(self, name: str, action: Callable[[], int], interval: float, drain: bool = False) -> None:
         self._channel_context.name = name
@@ -1056,7 +1073,7 @@ class CloudSyncService:
                 self._mark_failure(exc)
                 limit = 30.0 if name in {"latest", "heartbeat"} else 300.0
                 delay = min(limit, round(2 ** min(failure_count, 8) * random.uniform(0.8, 1.2), 1))
-                self.add_log("ERROR", "cloud_sync_failed", f"{name}: retry in {delay:g}s: {exc}")
+                self._log_channel_error("cloud_sync_failed", f"{name}: retry in {delay:g}s: {exc}")
                 self._stop.wait(delay)
 
     def _run(self) -> None:
@@ -1075,10 +1092,23 @@ class CloudSyncService:
         if self.remote_discovery_enabled:
             channels.append(("discovery", self.pull_discovery_job_once, self.discovery_interval, False))
             channels.append(("identity_evidence", self.report_assigned_identity_once, 900.0, False))
-        workers = [threading.Thread(target=self._run_channel, args=args, name=f"cloud-{args[0]}", daemon=True) for args in channels]
-        for worker in workers:
+        self._workers = {
+            args[0]: threading.Thread(target=self._run_channel, args=args, name=f"cloud-{args[0]}", daemon=True)
+            for args in channels
+        }
+        for worker in self._workers.values():
             worker.start()
-        self._stop.wait()
+        while not self._stop.wait(1.0):
+            for args in channels:
+                name = args[0]
+                if self._stop.is_set():
+                    break
+                # Replace only exited workers, never a slow or blocked live worker.
+                if not self._workers[name].is_alive():
+                    worker = threading.Thread(target=self._run_channel, args=args, name=f"cloud-{name}", daemon=True)
+                    self._workers[name] = worker
+                    worker.start()
+                    self._log_channel_error("cloud_worker_restarted", f"{name}: exited worker restarted")
         deadline = time.monotonic() + 24
-        for worker in workers:
+        for worker in self._workers.values():
             worker.join(timeout=max(0, deadline - time.monotonic()))

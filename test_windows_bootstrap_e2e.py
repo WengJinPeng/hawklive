@@ -48,7 +48,7 @@ class WindowsBootstrapTests(unittest.TestCase):
             lines=original.splitlines(keepends=True)
             p.write_text(''.join(lines[:node.lineno-1])+f'TRUSTED_KEYS: dict[str,str] = {{"hawkhive-2026":{public!r}}}\n'+''.join(lines[node.end_lineno:]),encoding='utf-8')
             if name=='bridge':
-                p=target/'cloud_sync.py';s=p.read_text(encoding='utf-8');assert 'COLLECTOR_VERSION = "0.6.15"' in s
+                p=target/'cloud_sync.py';s=p.read_text(encoding='utf-8');assert 'COLLECTOR_VERSION = "0.6.16"' in s
             result=subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--clean','--onefile','--name',name,
                 '--collect-data','certifi','--add-data',str(target/'public')+';public','--distpath',str(cls.folder/'bin'),
                 '--workpath',str(cls.folder/('build-'+name)),'--specpath',str(cls.folder/('spec-'+name)),str(target/'windows_launcher.py')],
@@ -82,7 +82,7 @@ class WindowsBootstrapTests(unittest.TestCase):
         self.scope_seen=threading.Event();owner=self
         old,bridge=self.binaries;self.bridge=bridge
         now=int(time.time())
-        self.release=self.sign('release',dict(version='0.6.15',platform='windows-x64',protocol=1,size=bridge.stat().st_size,
+        self.release=self.sign('release',dict(version='0.6.16',platform='windows-x64',protocol=1,size=bridge.stat().st_size,
                                   sha256=b.digest(bridge),issued_at=now,expires_at=now+86400))
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args):pass
